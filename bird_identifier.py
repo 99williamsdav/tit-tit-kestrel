@@ -52,6 +52,8 @@ class BirdIdentifier:
     def __init__(self):
         self.sample_rate = SAMPLE_RATE
         self.chunk_duration = CHUNK_DURATION
+        self.step_duration = 1  # seconds
+        self.step_samples = int(self.sample_rate * self.step_duration)
         self.chunk_samples = int(self.sample_rate * self.chunk_duration)
         self.confidence_threshold = CONFIDENCE_THRESHOLD
         self.audio_playback_times = AUDIO_PLAYBACK_TIMES
@@ -190,7 +192,7 @@ class BirdIdentifier:
         Args:
             duration: Duration to listen in seconds (None for infinite)
         """
-        log(f"\nListening for birds... (Chunk size: {self.chunk_duration}s)")
+        log(f"\nListening for birds... (Analysis window: {self.chunk_duration}s, step: {self.step_duration}s)")
         log("Press Ctrl+C to stop\n")
 
         detected_birds = defaultdict(int)
@@ -204,33 +206,50 @@ class BirdIdentifier:
                 channels=1,
                 rate=self.sample_rate,
                 input=True,
-                frames_per_buffer=self.chunk_samples
+                frames_per_buffer=self.step_samples
             )
         except Exception as e:
             log(f"Could not open audio stream: {e}")
             audio_interface.terminate()
             return
 
+        # Rolling buffer for sliding-window audio analysis
+        buffer = np.zeros(self.chunk_samples, dtype=np.float32)
+        buffer_filled = 0
+
         try:
             while True:
-                # Capture audio chunk
-                log("Recording audio chunk...")
-                data = stream.read(self.chunk_samples, exception_on_overflow=False)
+                # Capture the next 1-second audio segment
+                log("Recording next 1-second audio segment...")
+                data = stream.read(self.step_samples, exception_on_overflow=False)
                 audio_chunk = np.frombuffer(data, dtype=np.int16).astype(np.float32)
                 audio_chunk /= np.iinfo(np.int16).max
+
+                # Shift the rolling buffer and append newest audio
+                if self.step_samples < self.chunk_samples:
+                    buffer[:-self.step_samples] = buffer[self.step_samples:]
+                    buffer[-self.step_samples:] = audio_chunk
+                else:
+                    buffer = audio_chunk[-self.chunk_samples:]
+
+                buffer_filled = min(buffer_filled + self.step_samples, self.chunk_samples)
 
                 # Basic audio-level analysis to verify microphone input
                 try:
                     peak = float(np.max(np.abs(audio_chunk))) if audio_chunk.size else 0.0
                     rms = float(np.sqrt(np.mean(np.square(audio_chunk)))) if audio_chunk.size else 0.0
                     db = 20.0 * np.log10(rms + 1e-9)
-                    log(f"Audio level - peak: {peak:.3f}, RMS: {rms:.3f}, dBFS: {db:.1f}")
+                    #log(f"Audio level - peak: {peak:.3f}, RMS: {rms:.3f}, dBFS: {db:.1f}")
                 except Exception:
                     log("Audio level - could not compute metrics on chunk")
 
-                # Identify birds
-                log("Identifying birds...")
-                detections = self.identify_birds(audio_chunk)
+                detections = []
+                if buffer_filled >= self.chunk_samples:
+                    # Identify birds using the most recent 3 seconds of audio
+                    log("Identifying birds in the last 3 seconds...")
+                    detections = self.identify_birds(buffer)
+                else:
+                    log("Waiting for enough audio to fill the analysis window...")
 
                 if detections:
                     log(f"\n[{time.strftime('%H:%M:%S')}] Birds detected:         ")
@@ -247,7 +266,7 @@ class BirdIdentifier:
                     
                     # Play back the audio chunk that contained the bird
                     log("Playing back detected audio...")
-                    self._play_audio(audio_chunk)
+                    self._play_audio(buffer)
                     log("")
                 else:
                     log("No birds detected")
